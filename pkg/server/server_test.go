@@ -80,4 +80,24 @@ func TestServer_HealthDevicesMCPAndEmbeddedWeb(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "aero-harmony") {
 		t.Fatalf("expected embedded index.html, got code=%d", rec.Code)
 	}
+
+	// Cross-origin CSRF on /api/v1/mcp MUST be blocked
+	evilReq := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
+	evilReq.Header.Set("Origin", "https://evil.example")
+	evilReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, evilReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin MCP POST, got %d", rec.Code)
+	}
+
+	// Loopback simple-request CSRF (text/plain with Origin) MUST be blocked
+	noCorsReq := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`))
+	noCorsReq.Header.Set("Origin", "http://127.0.0.1:8787")
+	noCorsReq.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, noCorsReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for text/plain CSRF POST, got %d", rec.Code)
+	}
 }

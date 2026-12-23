@@ -173,10 +173,26 @@ func (c *CLIController) Swipe(ctx context.Context, x1, y1, x2, y2, speedPxSec in
 	return c.client.ExecShellAction(ctx, c.serial, cmd)
 }
 
+func isSafeHarmonyKeyToken(k string) bool {
+	if k == "" || len(k) > 32 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *CLIController) KeyEvent(ctx context.Context, harmonyKey string) error {
 	k := strings.TrimSpace(harmonyKey)
 	if k == "" {
 		return nil
+	}
+	if !isSafeHarmonyKeyToken(k) {
+		return fmt.Errorf("harmony: invalid key token %q", harmonyKey)
 	}
 	return c.client.ExecShellAction(ctx, c.serial, "uitest uiInput keyEvent "+k)
 }
@@ -185,6 +201,9 @@ func (c *CLIController) CombineKeys(ctx context.Context, keys ...string) error {
 	var clean []string
 	for _, k := range keys {
 		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			if !isSafeHarmonyKeyToken(trimmed) {
+				return fmt.Errorf("harmony: invalid key token %q", k)
+			}
 			clean = append(clean, trimmed)
 		}
 	}
@@ -261,7 +280,9 @@ type DaemonController struct {
 	ownsFport  bool
 	rpcTimeout time.Duration
 	sessionID  uint32
+	driverRef  string
 	reqSeq     atomic.Uint64
+	closedFlag atomic.Bool
 
 	mu     sync.Mutex
 	conn   net.Conn
@@ -335,10 +356,12 @@ func StartDaemonController(ctx context.Context, client *Client, serial string, c
 	}
 
 	// Best-effort check/launch of device-side `uitest start-daemon` (never blocks indefinitely).
-	probeCtx, probeCancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	probeCtx, probeCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	pidOut, _ := client.runTimeout(probeCtx, 800*time.Millisecond, "-t", serial, "shell", "pidof uitest")
+	coldStarted := false
 	if strings.TrimSpace(string(pidOut)) == "" {
-		_, _ = client.runTimeout(probeCtx, 800*time.Millisecond, "-t", serial, "shell", "uitest start-daemon >/dev/null 2>&1 &")
+		_, _ = client.runTimeout(probeCtx, 800*time.Millisecond, "-t", serial, "shell", "nohup uitest start-daemon </dev/null >/dev/null 2>&1 &")
+		coldStarted = true
 	}
 	probeCancel()
 
@@ -354,7 +377,25 @@ func StartDaemonController(ctx context.Context, client *Client, serial string, c
 
 	addr := fmt.Sprintf("127.0.0.1:%d", localPort)
 	dialer := &net.Dialer{Timeout: dialTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	var conn net.Conn
+	attempts := 1
+	if coldStarted {
+		attempts = 4
+	}
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+				break
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = client.RemoveForwardPort(cleanCtx, serial, localSpec, remoteSpec)
@@ -398,11 +439,11 @@ func (d *DaemonController) call(ctx context.Context, method string, params map[s
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.closed || d.conn == nil {
+	if d.closedFlag.Load() || d.conn == nil {
 		return nil, ErrDaemonUnavailable
 	}
 
-	reqID := fmt.Sprintf("at_%d", d.reqSeq.Add(1))
+	reqID := fmt.Sprintf("ah_%d", d.reqSeq.Add(1))
 	req := UITestRPCRequest{
 		Module:    "com.ohos.devicetest.hypiumApiHelper",
 		Method:    method,
@@ -448,61 +489,87 @@ func (d *DaemonController) call(ctx context.Context, method string, params map[s
 func (d *DaemonController) handshake(ctx context.Context) error {
 	hCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
-	_, err := d.call(hCtx, "callHypiumApi", map[string]any{
+	res, err := d.call(hCtx, "callHypiumApi", map[string]any{
 		"api":  "Driver.create",
 		"args": []any{},
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	var ref string
+	if json.Unmarshal(bytes.TrimSpace(res), &ref) == nil && strings.TrimSpace(ref) != "" {
+		d.driverRef = strings.TrimSpace(ref)
+	}
+	return nil
+}
+
+func (d *DaemonController) driverParams(api string, args []any) map[string]any {
+	p := map[string]any{
+		"api":  api,
+		"args": args,
+	}
+	if d.driverRef != "" {
+		p["this"] = d.driverRef
+	}
+	return p
+}
+
+func harmonyKeyToDaemonCode(harmonyKey string) any {
+	k := strings.TrimSpace(harmonyKey)
+	if n, err := strconv.Atoi(k); err == nil {
+		return n
+	}
+	switch strings.ToLower(k) {
+	case "home":
+		return 1
+	case "back":
+		return 2
+	case "volume_up", "vol_up":
+		return 16
+	case "volume_down", "vol_down":
+		return 17
+	case "power", "lock":
+		return 18
+	case "mute", "volume_mute":
+		return 22
+	case "enter", "return":
+		return 2054
+	case "del", "delete", "backspace":
+		return 2055
+	case "recents", "overview":
+		return 2078
+	default:
+		return k
+	}
 }
 
 func (d *DaemonController) Tap(ctx context.Context, x, y int) error {
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.click",
-		"args": []any{x, y},
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.click", []any{x, y}))
 	return err
 }
 
 func (d *DaemonController) DoubleTap(ctx context.Context, x, y int) error {
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.doubleClick",
-		"args": []any{x, y},
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.doubleClick", []any{x, y}))
 	return err
 }
 
-func (d *DaemonController) LongPress(ctx context.Context, x, y int, durationMs int) error {
-	if durationMs <= 0 {
-		durationMs = 1500
-	}
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.longClick",
-		"args": []any{x, y, durationMs},
-	})
+func (d *DaemonController) LongPress(ctx context.Context, x, y int, _ int) error {
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.longClick", []any{x, y}))
 	return err
 }
 
 func (d *DaemonController) TouchDown(ctx context.Context, pointerID, x, y int) error {
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.touchDown",
-		"args": []any{pointerID, x, y},
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.touchDown", []any{pointerID, x, y}))
 	return err
 }
 
 func (d *DaemonController) TouchMove(ctx context.Context, pointerID, x, y int) error {
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.touchMove",
-		"args": []any{pointerID, x, y},
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.touchMove", []any{pointerID, x, y}))
 	return err
 }
 
 func (d *DaemonController) TouchUp(ctx context.Context, pointerID, x, y int) error {
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.touchUp",
-		"args": []any{pointerID, x, y},
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.touchUp", []any{pointerID, x, y}))
 	return err
 }
 
@@ -510,18 +577,12 @@ func (d *DaemonController) Swipe(ctx context.Context, x1, y1, x2, y2, speedPxSec
 	if speedPxSec <= 0 {
 		speedPxSec = harmonySwipeSpeedPxSec
 	}
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.swipe",
-		"args": []any{x1, y1, x2, y2, speedPxSec},
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.swipe", []any{x1, y1, x2, y2, speedPxSec}))
 	return err
 }
 
 func (d *DaemonController) KeyEvent(ctx context.Context, harmonyKey string) error {
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.triggerKey",
-		"args": []any{strings.TrimSpace(harmonyKey)},
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.triggerKey", []any{harmonyKeyToDaemonCode(harmonyKey)}))
 	return err
 }
 
@@ -529,16 +590,13 @@ func (d *DaemonController) CombineKeys(ctx context.Context, keys ...string) erro
 	args := make([]any, 0, len(keys))
 	for _, k := range keys {
 		if t := strings.TrimSpace(k); t != "" {
-			args = append(args, t)
+			args = append(args, harmonyKeyToDaemonCode(t))
 		}
 	}
 	if len(args) == 0 {
 		return nil
 	}
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.triggerCombineKeys",
-		"args": args,
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.triggerCombineKeys", args))
 	return err
 }
 
@@ -547,10 +605,7 @@ func (d *DaemonController) InputText(ctx context.Context, focusX, focusY int, te
 	if clean == "" {
 		return nil
 	}
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.inputText",
-		"args": []any{map[string]int{"x": focusX, "y": focusY}, clean},
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.inputText", []any{map[string]int{"x": focusX, "y": focusY}, clean}))
 	return err
 }
 
@@ -559,10 +614,7 @@ func (d *DaemonController) SetClipboard(ctx context.Context, text string) error 
 	if clean == "" {
 		return nil
 	}
-	_, err := d.call(ctx, "callHypiumApi", map[string]any{
-		"api":  "Driver.setClipboard",
-		"args": []any{clean},
-	})
+	_, err := d.call(ctx, "callHypiumApi", d.driverParams("Driver.setClipboard", []any{clean}))
 	return err
 }
 
@@ -588,19 +640,19 @@ func (d *DaemonController) DumpLayoutJSON(ctx context.Context) ([]byte, error) {
 }
 
 func (d *DaemonController) Close() error {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
+	if !d.closedFlag.CompareAndSwap(false, true) {
 		return nil
 	}
+	// Close the underlying TCP socket immediately without waiting on d.mu so any blocked RPC
+	// unblocks promptly instead of stalling Close() for up to rpcTimeout (4s).
+	if d.conn != nil {
+		_ = d.conn.Close()
+	}
+	d.mu.Lock()
 	d.closed = true
-	conn := d.conn
 	d.conn = nil
 	d.mu.Unlock()
 
-	if conn != nil {
-		_ = conn.Close()
-	}
 	if d.ownsFport && d.client != nil && d.serial != "" && d.localSpec != "" && d.remoteSpec != "" {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = d.client.RemoveForwardPort(cleanCtx, d.serial, d.localSpec, d.remoteSpec)
@@ -677,6 +729,44 @@ func (h *HybridController) DaemonLocalAddr() string {
 	return ""
 }
 
+func (h *HybridController) maybeReconnectDaemon(ctx context.Context) *DaemonController {
+	h.mu.RLock()
+	d := h.daemon
+	lastFail := h.lastFailAt
+	h.mu.RUnlock()
+	if d != nil {
+		return d
+	}
+	if lastFail.IsZero() || time.Since(lastFail) < defaultDaemonRetryBackoff || h.cli == nil || h.cli.client == nil {
+		return nil
+	}
+	// Only attempt automatic reconnection for real host ExecRunner (avoid unexpected probes in unit tests).
+	if _, isRealExec := h.cli.client.Runner().(*ExecRunner); !isRealExec {
+		return nil
+	}
+	h.mu.Lock()
+	if h.daemon != nil {
+		d = h.daemon
+		h.mu.Unlock()
+		return d
+	}
+	if time.Since(h.lastFailAt) < defaultDaemonRetryBackoff {
+		h.mu.Unlock()
+		return nil
+	}
+	h.lastFailAt = time.Now()
+	h.mu.Unlock()
+
+	pCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	reconn, err := StartDaemonController(pCtx, h.cli.client, h.cli.serial, DaemonConfig{})
+	if err != nil {
+		return nil
+	}
+	h.AttachDaemon(reconn)
+	return reconn
+}
+
 func (h *HybridController) runWithFallback(daemonFn func(*DaemonController) error, cliFn func() error) error {
 	if d := h.currentDaemon(); d != nil {
 		if err := daemonFn(d); err == nil {
@@ -688,6 +778,9 @@ func (h *HybridController) runWithFallback(daemonFn func(*DaemonController) erro
 }
 
 func (h *HybridController) Tap(ctx context.Context, x, y int) error {
+	if h.currentDaemon() == nil {
+		_ = h.maybeReconnectDaemon(ctx)
+	}
 	return h.runWithFallback(
 		func(d *DaemonController) error { return d.Tap(ctx, x, y) },
 		func() error { return h.cli.Tap(ctx, x, y) },

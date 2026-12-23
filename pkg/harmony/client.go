@@ -720,9 +720,9 @@ func (c *Client) EnableWirelessHDC(ctx context.Context, udid string, port int) (
 	if port < 1024 || port > 65535 {
 		return "", fmt.Errorf("harmony wireless hdc: invalid port %d (must be 1024..65535)", port)
 	}
-	ipOut, err := c.runTimeout(ctx, 4*time.Second, "-t", udid, "shell", "ip addr show wlan0 2>/dev/null || ifconfig wlan0 2>/dev/null")
+	ipOut, err := c.runTimeout(ctx, 4*time.Second, "-t", udid, "shell", "ip addr show wlan0 2>/dev/null || ip addr show wlan1 2>/dev/null || ifconfig wlan0 2>/dev/null || ifconfig eth0 2>/dev/null")
 	if err != nil && len(ipOut) == 0 {
-		return "", fmt.Errorf("harmony wireless hdc: query wlan0 IP on %s: %w", udid, err)
+		return "", fmt.Errorf("harmony wireless hdc: query Wi-Fi IP on %s: %w", udid, err)
 	}
 	ip, ok := ParseHarmonyWLANIP(string(ipOut))
 	if !ok {
@@ -732,20 +732,56 @@ func (c *Client) EnableWirelessHDC(ctx context.Context, udid string, port int) (
 		return "", fmt.Errorf("harmony wireless hdc: tmode port %d on %s: %w (%s)", port, udid, tErr, summarizeOutput(out))
 	}
 	endpoint := fmt.Sprintf("%s:%d", ip, port)
-	if out, cErr := c.runTimeout(ctx, 6*time.Second, "tconn", endpoint); cErr != nil {
-		return "", fmt.Errorf("harmony wireless hdc: tconn %s: %w (%s)", endpoint, cErr, summarizeOutput(out))
+	var lastErr error
+	var lastOut []byte
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt == 0 {
+			// Give hdcd a brief moment to switch to TCP listening mode on physical devices.
+			if _, isExec := c.runner.(*ExecRunner); isExec {
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(1200 * time.Millisecond):
+				}
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Duration(attempt) * 800 * time.Millisecond):
+			}
+		}
+		out, cErr := c.runTimeout(ctx, 6*time.Second, "tconn", endpoint)
+		if cErr == nil && !strings.Contains(strings.ToLower(string(out)), "fail") {
+			return endpoint, nil
+		}
+		lastOut = out
+		if cErr != nil {
+			lastErr = cErr
+		} else {
+			lastErr = fmt.Errorf("tconn failed: %s", summarizeOutput(out))
+		}
 	}
-	return endpoint, nil
+	return "", fmt.Errorf("harmony wireless hdc: tconn %s: %w (%s)", endpoint, lastErr, summarizeOutput(lastOut))
 }
 
-// PullFileLimited pulls a file from a HarmonyOS device via `hdc file recv` (with bounded `shell cat` fallback),
-// enforcing `maxBytes` to protect Agent memory when serving browser file downloads.
+func hasPathTraversalSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// PullFileLimited pulls a file from a HarmonyOS device via `hdc file recv` (with streaming bounded `shell cat` fallback),
+// enforcing `maxBytes` to protect memory when serving file downloads.
 func (c *Client) PullFileLimited(ctx context.Context, udid, remotePath string, maxBytes int64) ([]byte, error) {
 	if err := ValidateUDID(udid); err != nil {
 		return nil, err
 	}
 	cleanPath := strings.TrimSpace(remotePath)
-	if cleanPath == "" || !strings.HasPrefix(cleanPath, "/") || strings.Contains(cleanPath, "..") || strings.ContainsAny(cleanPath, "\x00\r\n") {
+	if cleanPath == "" || !strings.HasPrefix(cleanPath, "/") || hasPathTraversalSegment(cleanPath) || strings.ContainsAny(cleanPath, "\x00\r\n") {
 		return nil, fmt.Errorf("harmony pull file: invalid remote path %q", remotePath)
 	}
 	if maxBytes <= 0 {
@@ -759,7 +795,7 @@ func (c *Client) PullFileLimited(ctx context.Context, udid, remotePath string, m
 		}
 	}
 
-	tmpFile, err := os.CreateTemp("", "aerotest-harmony-pull-*")
+	tmpFile, err := os.CreateTemp("", "aero-harmony-pull-*")
 	if err == nil {
 		localPath := tmpFile.Name()
 		_ = tmpFile.Close()
@@ -776,6 +812,20 @@ func (c *Client) PullFileLimited(ctx context.Context, udid, remotePath string, m
 					return data, nil
 				}
 			}
+		}
+	}
+
+	// Stream cat fallback with io.LimitReader to prevent unbounded memory growth on oversized files.
+	sCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if stream, sErr := c.runner.StartStream(sCtx, "-t", udid, "shell", "cat "+shellSingleQuote(cleanPath)); sErr == nil && stream != nil {
+		defer stream.Close()
+		data, rErr := io.ReadAll(io.LimitReader(stream, maxBytes+1))
+		if rErr == nil {
+			if int64(len(data)) > maxBytes {
+				return nil, fmt.Errorf("harmony pull file %q: size exceeds limit of %d bytes", cleanPath, maxBytes)
+			}
+			return data, nil
 		}
 	}
 

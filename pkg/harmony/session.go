@@ -214,15 +214,16 @@ func (p *HDCReconnectPolicy) Reset() {
 
 // SessionConfig configures a HarmonyOS NEXT streaming and remote control session over `hdc`.
 type SessionConfig struct {
-	SessionID       string
-	Serial          string
-	PhysicalWidth   uint16
-	PhysicalHeight  uint16
-	Quality         protocol.QualityConfig
-	Client          *Client
-	Pipe            protocol.StreamPipe
-	OnExit          func(err error)
-	CaptureInterval time.Duration
+	SessionID         string
+	Serial            string
+	PhysicalWidth     uint16
+	PhysicalHeight    uint16
+	Quality           protocol.QualityConfig
+	Client            *Client
+	Pipe              protocol.StreamPipe
+	OnExit            func(err error)
+	OnClosed          func()
+	CaptureInterval   time.Duration
 	// Daemon optionally supplies an already-connected `uitest start-daemon` controller.
 	Daemon *DaemonController
 	// EnableDaemonProbe attempts to connect to `uitest start-daemon` automatically during StartSession,
@@ -232,7 +233,7 @@ type SessionConfig struct {
 	DisableSmartFPS bool
 }
 
-// Session implements agentcore.ActiveSession for HarmonyOS NEXT physical devices.
+// Session implements a live HarmonyOS NEXT streaming & remote control session.
 type Session struct {
 	id              string
 	serial          string
@@ -242,6 +243,7 @@ type Session struct {
 	controller      *HybridController
 	pipe            protocol.StreamPipe
 	onExit          func(err error)
+	onClosed        func()
 	captureInterval time.Duration
 	disableSmartFPS bool
 	capSlot         string
@@ -253,6 +255,7 @@ type Session struct {
 	wg              sync.WaitGroup
 
 	lastInteractionNs atomic.Int64
+	activeEngine      atomic.Value // "external_h264" | "uitest_daemon_stream" | "snapshot_display"
 	lastFrameHash     atomic.Uint64
 	sameFrameStreak   atomic.Int32
 
@@ -331,6 +334,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		controller:      controller,
 		pipe:            cfg.Pipe,
 		onExit:          cfg.OnExit,
+		onClosed:        cfg.OnClosed,
 		captureInterval: cfg.CaptureInterval,
 		disableSmartFPS: cfg.DisableSmartFPS || cfg.CaptureInterval > 0,
 		capSlot:         slot,
@@ -349,6 +353,7 @@ func StartSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		actionCh: make(chan func(context.Context), 64),
 	}
 	s.markInteraction()
+	s.activeEngine.Store("snapshot_display")
 
 	if err := s.emitJPEGFrame(firstJPEG); err != nil {
 		sCancel()
@@ -380,8 +385,17 @@ func (s *Session) ControlMode() string {
 	return "cli"
 }
 
-// SetClipboard satisfies agentcore.ClipboardSetter so UTF-8/Chinese automation input and clipboard sync
-// can reuse the active HarmonyOS controller (preferring persistent daemon RPC when attached).
+// ScreenEngine reports the currently active HarmonyOS screen capture engine
+// ("external_h264", "uitest_daemon_stream", or "snapshot_display").
+func (s *Session) ScreenEngine() string {
+	if v, ok := s.activeEngine.Load().(string); ok && v != "" {
+		return v
+	}
+	return "snapshot_display"
+}
+
+// SetClipboard pushes UTF-8/Chinese text to the active HarmonyOS controller
+// (preferring persistent daemon RPC when attached).
 func (s *Session) SetClipboard(ctx context.Context, text string) error {
 	s.markInteraction()
 	if s.controller != nil {
@@ -398,9 +412,16 @@ func (s *Session) DumpUIHierarchy(ctx context.Context) (protocol.UIHierarchyResu
 	h := int(s.physHeight)
 	s.mu.RUnlock()
 	if s.controller != nil {
+		viaDaemon := s.controller.Mode() == "daemon"
 		raw, err := s.controller.DumpLayoutJSON(ctx)
 		if err == nil && len(raw) > 0 {
-			return ParseHarmonyUITestJSON(s.serial, raw, w, h)
+			res, pErr := ParseHarmonyUITestJSON(s.serial, raw, w, h)
+			if pErr == nil {
+				if viaDaemon {
+					res.DumpSource = protocol.UIDumpSourceHarmonyUITestDaemon
+				}
+				return res, nil
+			}
 		}
 	}
 	return s.client.DumpUIHierarchy(ctx, s.serial, w, h)
@@ -471,6 +492,9 @@ func (s *Session) shutdown(unexpectedErr error) {
 			s.frameQueue.Close()
 		}
 		_ = s.pipe.Close()
+		if s.onClosed != nil {
+			s.onClosed()
+		}
 		if !s.stoppedByCaller.Load() && unexpectedErr != nil && s.onExit != nil {
 			go s.onExit(unexpectedErr)
 		}
@@ -524,8 +548,24 @@ func (s *Session) emitJPEGFrame(jpegBytes []byte) error {
 		case matchesRotated:
 			rot = 90
 		default:
-			// Foldable unfold/fold transition (e.g. 1080x2504 -> 2224x2496): adopt new logical geometry.
-			physW, physH = codedW, codedH
+			// Foldable unfold/fold transition (e.g. 1080x2504 -> 2224x2496):
+			// Avoid overwriting physical dimensions with a quality-downscaled JPEG; preserve
+			// scaled physical estimate if downscaled, or adopt coded dimensions when unscaled.
+			maxCoded := int(codedW)
+			if int(codedH) > maxCoded {
+				maxCoded = int(codedH)
+			}
+			maxPhys := int(physW)
+			if int(physH) > maxPhys {
+				maxPhys = int(physH)
+			}
+			if s.quality.MaxSize > 0 && maxCoded <= int(s.quality.MaxSize)+2 && maxPhys > maxCoded {
+				scaleUp := float64(maxPhys) / float64(maxCoded)
+				physW = uint16(math.Round(float64(codedW) * scaleUp))
+				physH = uint16(math.Round(float64(codedH) * scaleUp))
+			} else {
+				physW, physH = codedW, codedH
+			}
 			s.physWidth, s.physHeight = physW, physH
 			rot = 0
 		}
@@ -575,11 +615,33 @@ func (s *Session) runCaptureLoop() {
 		if h264Bin := ResolveH264HelperBinary(); h264Bin != "" {
 			s.mu.RLock()
 			q := s.quality
+			physW, physH := s.physWidth, s.physHeight
 			s.mu.RUnlock()
+			s.activeEngine.Store("external_h264")
+			if physW > 0 && physH > 0 {
+				meta := protocol.ScreenMeta{
+					CodedWidth:     physW,
+					CodedHeight:    physH,
+					PhysicalWidth:  physW,
+					PhysicalHeight: physH,
+				}
+				s.mu.Lock()
+				s.lastMeta = meta
+				s.mu.Unlock()
+				_ = s.sendFrame(s.ctx, protocol.EncodeScreenMetaFrame(uint64(time.Now().UnixMicro()), meta))
+			}
+			var pipeFailed atomic.Bool
 			_ = StreamExternalH264Helper(s.ctx, h264Bin, s.serial, q, func(frame []byte) error {
-				return s.sendFrame(s.ctx, frame)
+				if err := s.sendFrame(s.ctx, frame); err != nil {
+					pipeFailed.Store(true)
+					return err
+				}
+				return nil
 			})
-			if s.ctx.Err() != nil {
+			if s.ctx.Err() != nil || pipeFailed.Load() {
+				if pipeFailed.Load() && s.ctx.Err() == nil {
+					s.shutdown(errors.New("harmony h264 stream pipe closed"))
+				}
 				return
 			}
 		}
@@ -589,7 +651,15 @@ func (s *Session) runCaptureLoop() {
 	// bypassing per-frame `hdc` process spawning and `/data/local/tmp` disk I/O.
 	if s.captureInterval == 0 && s.controller != nil {
 		if daemonAddr := s.controller.DaemonLocalAddr(); daemonAddr != "" {
-			_ = StreamDaemonScreen(s.ctx, daemonAddr, DaemonStreamOptions{Scale: 0.75}, func(jpegBytes []byte) error {
+			s.mu.RLock()
+			q := s.quality
+			s.mu.RUnlock()
+			scale := daemonScaleForQuality(q)
+			s.activeEngine.Store("uitest_daemon_stream")
+			_ = StreamDaemonScreen(s.ctx, daemonAddr, DaemonStreamOptions{
+				Scale:       scale,
+				ReadTimeout: 30 * time.Second,
+			}, func(jpegBytes []byte) error {
 				if !s.disableSmartFPS && s.shouldSkipDuplicateFrame(jpegBytes) {
 					return nil
 				}
@@ -611,6 +681,7 @@ func (s *Session) runCaptureLoop() {
 	}
 
 	// Priority 2 (universal fallback): Smart-FPS `snapshot_display` / `uitest screenCap` capture loop.
+	s.activeEngine.Store("snapshot_display")
 	consecutiveFailures := 0
 	for {
 		if s.ctx.Err() != nil {
@@ -752,16 +823,43 @@ func (s *Session) enqueueAction(fn func(context.Context)) {
 	}
 }
 
-func (s *Session) scalePoint(x, y, screenW, screenH uint16) (int, int) {
+func daemonScaleForQuality(q protocol.QualityConfig) float64 {
+	switch {
+	case q.MaxSize == 0 || q.MaxSize >= 1080:
+		return 1.0
+	case q.MaxSize <= 544:
+		return 0.5
+	default:
+		return 0.7
+	}
+}
+
+// targetDeviceDimensions returns the physical device screen dimensions oriented
+// to match the current rotation (swapped for 90°/270° landscape), so `uitest`
+// receives exact device coordinates regardless of stream quality downscaling.
+func (s *Session) targetDeviceDimensions() (int, int) {
 	s.mu.RLock()
-	targetW := int(s.lastMeta.CodedWidth)
-	targetH := int(s.lastMeta.CodedHeight)
-	if targetW <= 0 || targetH <= 0 {
-		targetW = int(s.physWidth)
-		targetH = int(s.physHeight)
+	physW := int(s.lastMeta.PhysicalWidth)
+	physH := int(s.lastMeta.PhysicalHeight)
+	rot := s.lastMeta.Rotation
+	if physW <= 0 || physH <= 0 {
+		physW = int(s.physWidth)
+		physH = int(s.physHeight)
+	}
+	if physW <= 0 || physH <= 0 {
+		physW = int(s.lastMeta.CodedWidth)
+		physH = int(s.lastMeta.CodedHeight)
 	}
 	s.mu.RUnlock()
 
+	if rot == 90 || rot == 270 {
+		physW, physH = physH, physW
+	}
+	return physW, physH
+}
+
+func (s *Session) scalePoint(x, y, screenW, screenH uint16) (int, int) {
+	targetW, targetH := s.targetDeviceDimensions()
 	if screenW == 0 || screenH == 0 || targetW <= 0 || targetH <= 0 {
 		return int(x), int(y)
 	}
@@ -828,8 +926,8 @@ func (s *Session) runControlLoop() {
 			}
 
 		case protocol.FrameSetClipboard:
-			if paste, text, err := protocol.DecodeSetClipboard(hdr, payload); err == nil && paste && text != "" {
-				s.handleTextInput(text)
+			if paste, text, err := protocol.DecodeSetClipboard(hdr, payload); err == nil && text != "" {
+				s.handleClipboardSet(text, paste)
 			}
 
 		case protocol.FrameDeviceCommand:
@@ -946,14 +1044,7 @@ func (s *Session) handleScrollEvent(ev protocol.ScrollEvent) {
 		dy = -640
 	}
 
-	s.mu.RLock()
-	maxW := int(s.lastMeta.CodedWidth)
-	maxH := int(s.lastMeta.CodedHeight)
-	if maxW <= 0 || maxH <= 0 {
-		maxW = int(s.physWidth)
-		maxH = int(s.physHeight)
-	}
-	s.mu.RUnlock()
+	maxW, maxH := s.targetDeviceDimensions()
 
 	toX := clampInt(px+dx, 10, max(10, maxW-10))
 	toY := clampInt(py+dy, 10, max(10, maxH-10))
@@ -974,6 +1065,27 @@ func (s *Session) handleKeyEvent(ev protocol.KeyEvent) {
 	mapped := MapAndroidKeyToHarmony(int(ev.KeyCode))
 	s.enqueueAction(func(aCtx context.Context) {
 		_ = s.controller.KeyEvent(aCtx, mapped)
+	})
+}
+
+func (s *Session) handleClipboardSet(text string, paste bool) {
+	s.markInteraction()
+	if sanitizeHarmonyInputText(text) == "" {
+		return
+	}
+	s.mu.RLock()
+	fx := s.lastFocusX
+	fy := s.lastFocusY
+	s.mu.RUnlock()
+	s.enqueueAction(func(aCtx context.Context) {
+		if err := s.controller.SetClipboard(aCtx, text); err != nil && paste {
+			_ = s.controller.InputText(aCtx, fx, fy, text)
+			return
+		}
+		if paste && s.controller.Mode() == "daemon" {
+			// Ctrl+V paste on HarmonyOS (2072 = Ctrl, 2038 = V)
+			_ = s.controller.CombineKeys(aCtx, "2072", "2038")
+		}
 	})
 }
 

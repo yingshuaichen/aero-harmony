@@ -43,7 +43,7 @@ func StreamDaemonScreen(
 	}
 	readTimeout := opts.ReadTimeout
 	if readTimeout <= 0 {
-		readTimeout = 3 * time.Second
+		readTimeout = 30 * time.Second
 	}
 	scale := opts.Scale
 	if scale <= 0 || scale > 1.0 {
@@ -61,7 +61,7 @@ func StreamDaemonScreen(
 			Module:    "com.ohos.devicetest.hypiumApiHelper",
 			Method:    "Captures",
 			Params:    map[string]any{"api": "stopCaptureScreen"},
-			RequestID: "at_stream_stop",
+			RequestID: "ah_stream_stop",
 		}
 		if body, mErr := json.Marshal(stopReq); mErr == nil {
 			if frame, fErr := EncodeUITestRPCFrame(2, body); fErr == nil {
@@ -72,13 +72,14 @@ func StreamDaemonScreen(
 		_ = conn.Close()
 	}()
 
-	// Close connection immediately when ctx cancels so blocked Read returns promptly.
+	// Unblock any pending Read promptly when ctx cancels without closing conn prematurely,
+	// allowing the defer above to transmit graceful stopCaptureScreen before closing.
 	doneCancel := make(chan struct{})
 	defer close(doneCancel)
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = conn.Close()
+			_ = conn.SetReadDeadline(time.Now())
 		case <-doneCancel:
 		}
 	}()
@@ -90,7 +91,7 @@ func StreamDaemonScreen(
 			"api":   "startCaptureScreen",
 			"scale": scale,
 		},
-		RequestID: "at_stream_start",
+		RequestID: "ah_stream_start",
 	}
 	body, err := json.Marshal(startReq)
 	if err != nil {
@@ -106,7 +107,6 @@ func StreamDaemonScreen(
 	}
 
 	reader := bufio.NewReaderSize(conn, 256*1024)
-	delivered := 0
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -128,7 +128,6 @@ func StreamDaemonScreen(
 			// Skip initial ACK frame (e.g. `{"result":"ok"}`) without failing.
 			continue
 		}
-		delivered++
 		if err := onFrame(jpegBytes); err != nil {
 			return err
 		}

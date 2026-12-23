@@ -147,13 +147,18 @@
   function resetDecoder() {
     if (state.decoder) { try { state.decoder.close(); } catch {} state.decoder = null; }
     state.spsPps = null;
+    state.needsKeyframe = true;
   }
 
   function ensureWebCodecs(spsPps) {
     resetDecoder();
     state.spsPps = new Uint8Array(spsPps);
-    if (typeof window.VideoDecoder !== "function" || typeof window.EncodedVideoChunk !== "function") return;
+    if (typeof window.VideoDecoder !== "function" || typeof window.EncodedVideoChunk !== "function") {
+      $("hud-decoder").textContent = window.isSecureContext ? "WebCodecs unavailable" : "Use localhost/HTTPS for H.264";
+      return;
+    }
     const codec = extractAvcCodec(state.spsPps);
+    state.needsKeyframe = true;
     state.decoder = new window.VideoDecoder({
       output: (frame) => {
         if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
@@ -164,7 +169,13 @@
         frame.close();
         recordRenderedFrame();
       },
-      error: () => {},
+      error: () => {
+        const cached = state.spsPps;
+        resetDecoder();
+        if (cached && cached.byteLength > 0) {
+          try { ensureWebCodecs(cached); } catch {}
+        }
+      },
     });
     state.decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
     $("hud-decoder").textContent = `WebCodecs GPU (${codec})`;
@@ -172,21 +183,36 @@
 
   function feedH264(isKey, tsUs, nalu) {
     if (!state.decoder || state.decoder.state !== "configured") return;
+    if (state.needsKeyframe && !isKey) return;
+    if (!isKey && state.decoder.decodeQueueSize > 8) {
+      state.needsKeyframe = true;
+      return;
+    }
     let chunkData = nalu;
-    if (isKey && state.spsPps && state.spsPps.byteLength > 0) {
-      const merged = new Uint8Array(state.spsPps.byteLength + nalu.byteLength);
-      merged.set(state.spsPps, 0);
-      merged.set(nalu, state.spsPps.byteLength);
-      chunkData = merged;
+    if (isKey) {
+      state.needsKeyframe = false;
+      if (state.spsPps && state.spsPps.byteLength > 0) {
+        const merged = new Uint8Array(state.spsPps.byteLength + nalu.byteLength);
+        merged.set(state.spsPps, 0);
+        merged.set(nalu, state.spsPps.byteLength);
+        chunkData = merged;
+      }
     }
     try {
       state.decoder.decode(new window.EncodedVideoChunk({ type: isKey ? "key" : "delta", timestamp: Number(tsUs), data: chunkData }));
-    } catch {}
+    } catch {
+      state.needsKeyframe = true;
+    }
   }
 
   let jpegBusy = false;
+  let pendingJPEG = null;
   function feedJPEG(jpegBytes) {
-    if (jpegBusy) return;
+    if (state.decoder) resetDecoder();
+    if (jpegBusy) {
+      pendingJPEG = new Uint8Array(jpegBytes);
+      return;
+    }
     jpegBusy = true;
     $("hud-decoder").textContent = "Harmony Stream (JPEG)";
     const blob = new Blob([jpegBytes], { type: "image/jpeg" });
@@ -198,7 +224,14 @@
       ctx2d.drawImage(bmp, 0, 0);
       bmp.close();
       recordRenderedFrame();
-    }).catch(() => {}).finally(() => { jpegBusy = false; });
+    }).catch(() => {}).finally(() => {
+      jpegBusy = false;
+      if (pendingJPEG) {
+        const next = pendingJPEG;
+        pendingJPEG = null;
+        feedJPEG(next);
+      }
+    });
   }
 
   function recordRenderedFrame() {
@@ -254,10 +287,26 @@
     if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(buf);
   }
 
+  function stopActiveRecording() {
+    if (state.recorder && state.recorder.state === "recording") {
+      try { state.recorder.stop(); } catch {}
+    }
+    if (state.recordStream) {
+      try { state.recordStream.getTracks().forEach((t) => t.stop()); } catch {}
+      state.recordStream = null;
+    }
+    const btn = $("btn-record");
+    if (btn) { btn.classList.remove("recording"); btn.textContent = "Record"; }
+  }
+
   function disconnectStream() {
+    stopActiveRecording();
     if (state.pingTimer) { clearInterval(state.pingTimer); state.pingTimer = null; }
     if (state.statsTimer) { clearInterval(state.statsTimer); state.statsTimer = null; }
     if (state.ws) { try { state.ws.close(); } catch {} state.ws = null; }
+    state.activePointerId = null;
+    state.lastTouchPoint = null;
+    pendingJPEG = null;
     resetDecoder();
     $("stream-dot").className = "status-dot";
     $("hud-decoder").textContent = "Disconnected";
@@ -265,8 +314,22 @@
     $("hud-rtt").textContent = "-- ms";
   }
 
+  function resetInspectorState() {
+    state.snapshot = null;
+    state.webviews = [];
+    state.activeWebView = null;
+    highlightBox.style.display = "none";
+    $("snapshot-meta").textContent = "No snapshot";
+    $("tree-list").innerHTML = "";
+    $("webview-meta").textContent = "Not scanned";
+    $("webview-list").innerHTML = "";
+    $("webview-out").textContent = "Select a target page and run JS...";
+  }
+
   function connectDevice(serial) {
+    if (state.gridWallOpen) closeGridWall();
     disconnectStream();
+    if (state.activeSerial !== serial) resetInspectorState();
     state.activeSerial = serial;
     renderDeviceList();
     emptyStage.style.display = "none";
@@ -293,6 +356,11 @@
     ws.onmessage = (ev) => { if (ev.data instanceof ArrayBuffer) handleBinaryFrame(ev.data); };
     ws.onclose = () => {
       if (state.ws === ws) {
+        if (state.pingTimer) { clearInterval(state.pingTimer); state.pingTimer = null; }
+        if (state.statsTimer) { clearInterval(state.statsTimer); state.statsTimer = null; }
+        state.activePointerId = null;
+        state.lastTouchPoint = null;
+        state.ws = null;
         $("stream-dot").className = "status-dot";
         $("hud-decoder").textContent = "Stream Closed";
       }
@@ -315,7 +383,7 @@
     const pt = mapPoint(ev);
     state.lastTouchPoint = pt;
     try { canvas.setPointerCapture(ev.pointerId); } catch {}
-    sendWS(encodeTouch(TouchAction.Down, ev.pointerId, pt.x, pt.y, pt.w, pt.h));
+    sendWS(encodeTouch(TouchAction.Down, 0, pt.x, pt.y, pt.w, pt.h));
   });
 
   window.addEventListener("pointermove", (ev) => {
@@ -323,18 +391,18 @@
     const pt = mapPoint(ev);
     if (state.lastTouchPoint && state.lastTouchPoint.x === pt.x && state.lastTouchPoint.y === pt.y) return;
     state.lastTouchPoint = pt;
-    sendWS(encodeTouch(TouchAction.Move, ev.pointerId, pt.x, pt.y, pt.w, pt.h));
+    sendWS(encodeTouch(TouchAction.Move, 0, pt.x, pt.y, pt.w, pt.h));
   });
 
-  function finishPointer(ev) {
+  function finishPointer(ev, cancelled) {
     if (state.activePointerId !== ev.pointerId) return;
     const pt = mapPoint(ev);
     state.activePointerId = null;
     state.lastTouchPoint = null;
-    sendWS(encodeTouch(TouchAction.Up, ev.pointerId, pt.x, pt.y, pt.w, pt.h));
+    sendWS(encodeTouch(cancelled ? TouchAction.Cancel : TouchAction.Up, 0, pt.x, pt.y, pt.w, pt.h));
   }
-  window.addEventListener("pointerup", finishPointer);
-  window.addEventListener("pointercancel", finishPointer);
+  window.addEventListener("pointerup", (ev) => finishPointer(ev, false));
+  window.addEventListener("pointercancel", (ev) => finishPointer(ev, true));
 
   canvas.addEventListener("wheel", (ev) => {
     if (!state.ws) return;
@@ -347,27 +415,43 @@
   function toggleRecord() {
     const btn = $("btn-record");
     if (state.recorder && state.recorder.state === "recording") {
-      state.recorder.stop();
-      btn.classList.remove("recording");
-      btn.textContent = "Record";
+      stopActiveRecording();
       return;
     }
+    if (!state.activeSerial || !state.ws) return;
     if (typeof canvas.captureStream !== "function" || typeof window.MediaRecorder !== "function") return;
-    state.recordChunks = [];
-    const rec = new MediaRecorder(canvas.captureStream(30), { mimeType: MediaRecorder.isTypeSupported("video/webm;codecs=vp9") ? "video/webm;codecs=vp9" : "video/webm" });
-    rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) state.recordChunks.push(ev.data); };
-    rec.onstop = () => {
-      const blob = new Blob(state.recordChunks, { type: "video/webm" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `aero-harmony-${state.activeSerial || "recording"}-${Date.now()}.webm`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    };
-    rec.start(250);
-    state.recorder = rec;
-    btn.classList.add("recording");
-    btn.textContent = "Stop Rec";
+    const candidates = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm", "video/mp4"];
+    let mimeType = "";
+    if (typeof MediaRecorder.isTypeSupported === "function") {
+      mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+    }
+    try {
+      state.recordChunks = [];
+      const stream = canvas.captureStream(30);
+      state.recordStream = stream;
+      const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      const ext = (mimeType || "").includes("mp4") ? "mp4" : "webm";
+      rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) state.recordChunks.push(ev.data); };
+      rec.onstop = () => {
+        if (state.recordStream) {
+          try { state.recordStream.getTracks().forEach((t) => t.stop()); } catch {}
+          state.recordStream = null;
+        }
+        if (state.recordChunks.length === 0) return;
+        const blob = new Blob(state.recordChunks, { type: mimeType || "video/webm" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `aero-harmony-${state.activeSerial || "recording"}-${Date.now()}.${ext}`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      };
+      rec.start(250);
+      state.recorder = rec;
+      btn.classList.add("recording");
+      btn.textContent = "Stop Rec";
+    } catch (err) {
+      $("hud-decoder").textContent = `Record unsupported: ${err.message || err}`;
+    }
   }
 
   function closeGridWall() {
@@ -405,31 +489,62 @@
       const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(`${wsProto}//${location.host}/api/v1/devices/${encodeURIComponent(d.serial)}/stream?readonly=1`);
       ws.binaryType = "arraybuffer";
-      state.wallStreams.push({ ws, decoder: null });
+      const slot = { ws, decoder: null, spsPps: null, needsKey: true, jpegBusy: false };
+      state.wallStreams.push(slot);
       ws.onmessage = (ev) => {
         if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < HEADER_SIZE) return;
         const view = new DataView(ev.data);
         const type = view.getUint8(1);
+        const tsUs = view.getBigUint64(4, false);
         const pl = new Uint8Array(ev.data, HEADER_SIZE);
-        if (type === Frame.VideoJPEG) {
+        if (type === Frame.VideoConfig && typeof window.VideoDecoder === "function") {
+          if (slot.decoder) { try { slot.decoder.close(); } catch {} slot.decoder = null; }
+          slot.spsPps = new Uint8Array(pl);
+          slot.needsKey = true;
+          slot.decoder = new window.VideoDecoder({
+            output: (f) => {
+              if (tc.width !== f.displayWidth || tc.height !== f.displayHeight) { tc.width = f.displayWidth; tc.height = f.displayHeight; }
+              tctx.drawImage(f, 0, 0, tc.width, tc.height);
+              f.close();
+            },
+            error: () => { slot.needsKey = true; },
+          });
+          slot.decoder.configure({ codec: extractAvcCodec(slot.spsPps), optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+        } else if ((type === Frame.VideoKeyframe || type === Frame.VideoPFrame) && slot.decoder && slot.decoder.state === "configured") {
+          const isKey = type === Frame.VideoKeyframe;
+          if (slot.needsKey && !isKey) return;
+          if (isKey) slot.needsKey = false;
+          let chunkData = pl;
+          if (isKey && slot.spsPps && slot.spsPps.byteLength > 0) {
+            const merged = new Uint8Array(slot.spsPps.byteLength + pl.byteLength);
+            merged.set(slot.spsPps, 0);
+            merged.set(pl, slot.spsPps.byteLength);
+            chunkData = merged;
+          }
+          try { slot.decoder.decode(new window.EncodedVideoChunk({ type: isKey ? "key" : "delta", timestamp: Number(tsUs), data: chunkData })); } catch { slot.needsKey = true; }
+        } else if (type === Frame.VideoJPEG && !slot.jpegBusy) {
+          slot.jpegBusy = true;
           createImageBitmap(new Blob([pl], { type: "image/jpeg" })).then((b) => {
             if (tc.width !== b.width || tc.height !== b.height) { tc.width = b.width; tc.height = b.height; }
             tctx.drawImage(b, 0, 0, tc.width, tc.height);
             b.close();
-          }).catch(() => {});
+          }).catch(() => {}).finally(() => { slot.jpegBusy = false; });
         }
       };
     }
   }
 
   async function refreshDevices() {
-    const res = await fetch("/api/v1/devices");
-    const data = await res.json();
-    state.devices = Array.isArray(data.devices) ? data.devices : [];
-    $("device-count").textContent = String(state.devices.length);
-    renderDeviceList();
-    if (!state.activeSerial && state.devices.length === 1) connectDevice(state.devices[0].serial);
-    else if (state.activeSerial && !state.ws && state.devices.some((d) => d.serial === state.activeSerial)) connectDevice(state.activeSerial);
+    try {
+      const res = await fetch("/api/v1/devices");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.devices = Array.isArray(data.devices) ? data.devices : [];
+      $("device-count").textContent = String(state.devices.length);
+      renderDeviceList();
+      if (!state.activeSerial && state.devices.length === 1) connectDevice(state.devices[0].serial);
+      else if (state.activeSerial && !state.ws && state.devices.some((d) => d.serial === state.activeSerial)) connectDevice(state.activeSerial);
+    } catch {}
   }
 
   function renderDeviceList() {
@@ -452,7 +567,7 @@
           <span class="pill">${escapeHtml(d.connectionType || "usb")}</span>
           ${d.width && d.height ? `<span class="pill">${d.width}x${d.height}</span>` : ""}
           ${d.sdkInt ? `<span class="pill ok">API ${d.sdkInt}</span>` : ""}
-          ${d.battery ? `<span class="pill">${d.battery}%</span>` : ""}
+          ${typeof d.battery === "number" && d.battery >= 0 ? `<span class="pill">${d.battery}%</span>` : ""}
         </div>`;
       card.onclick = () => connectDevice(d.serial);
       root.appendChild(card);
@@ -508,11 +623,19 @@
       row.onmouseleave = () => { highlightBox.style.display = "none"; };
       row.querySelector("button").onclick = async (ev) => {
         ev.stopPropagation();
-        await fetch(`/api/v1/devices/${encodeURIComponent(state.activeSerial)}/action`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "tap", x: el.centerX, y: el.centerY }),
-        });
+        try {
+          const res = await fetch(`/api/v1/devices/${encodeURIComponent(state.activeSerial)}/action`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "tap", x: el.centerX, y: el.centerY }),
+          });
+          if (!res.ok) {
+            const d = await res.json().catch(() => ({}));
+            $("snapshot-meta").textContent = `Tap failed: ${d.error || res.status}`;
+          }
+        } catch (err) {
+          $("snapshot-meta").textContent = `Tap failed: ${err.message}`;
+        }
       };
       list.appendChild(row);
     }
@@ -538,6 +661,7 @@
     try {
       const res = await fetch(`/api/v1/devices/${encodeURIComponent(state.activeSerial)}/webviews`);
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       state.webviews = Array.isArray(data.webviews) ? data.webviews : [];
       $("webview-meta").textContent = `${state.webviews.length} ArkWeb page(s)`;
       renderWebViews();
@@ -551,6 +675,9 @@
   function renderWebViews() {
     const list = $("webview-list");
     list.innerHTML = "";
+    if (!state.activeWebView && state.webviews.length > 0) {
+      state.activeWebView = state.webviews[0];
+    }
     for (const wv of state.webviews) {
       const row = document.createElement("div");
       row.className = "el-row";
@@ -560,9 +687,6 @@
         <div class="el-sub">${escapeHtml(wv.url || wv.id)}</div>`;
       row.onclick = () => { state.activeWebView = wv; renderWebViews(); };
       list.appendChild(row);
-    }
-    if (!state.activeWebView && state.webviews.length > 0) {
-      state.activeWebView = state.webviews[0];
     }
   }
 
@@ -625,12 +749,14 @@
     a.click();
   };
   $("btn-send-text").onclick = () => {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     const text = $("text-input").value;
     if (!text) return;
     sendWS(encodeFrame(Frame.TextInject, 0, Date.now() * 1000, new TextEncoder().encode(text)));
     $("text-input").value = "";
   };
   $("btn-clipboard").onclick = () => {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     const text = $("text-input").value;
     if (!text) return;
     sendWS(encodeFrame(Frame.SetClipboard, 1, Date.now() * 1000, new TextEncoder().encode(text)));

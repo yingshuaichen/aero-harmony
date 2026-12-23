@@ -111,3 +111,34 @@ func TestPumpLengthPrefixedH264_ClassifiesSPSIDRAndPFrame(t *testing.T) {
 		t.Fatalf("unexpected H.264 frame classification: %+v", types)
 	}
 }
+
+func TestPumpLengthPrefixedH264_SplitsCombinedSPSPPSIDRAccessUnit(t *testing.T) {
+	var stream bytes.Buffer
+	writeUnit := func(nalu []byte) {
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], uint32(len(nalu)))
+		stream.Write(hdr[:])
+		stream.Write(nalu)
+	}
+	// Combined SPS(7) + PPS(8) + IDR(5) in a single Access Unit (typical hardware encoder output)
+	combined := []byte{
+		0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1f,
+		0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38, 0x80,
+		0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
+	}
+	writeUnit(combined)
+	writeUnit([]byte{0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22})
+
+	var types []protocol.FrameType
+	_ = PumpLengthPrefixedH264(context.Background(), &stream, func(frame []byte) error {
+		hdr, _, err := protocol.DecodeFrame(frame)
+		if err != nil {
+			t.Fatalf("DecodeFrame: %v", err)
+		}
+		types = append(types, hdr.Type)
+		return nil
+	})
+	if len(types) != 3 || types[0] != protocol.FrameVideoConfig || types[1] != protocol.FrameVideoKeyframe || types[2] != protocol.FrameVideoPFrame {
+		t.Fatalf("expected [VideoConfig, Keyframe, PFrame] from combined AU, got %+v", types)
+	}
+}

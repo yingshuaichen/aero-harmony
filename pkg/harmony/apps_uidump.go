@@ -30,8 +30,8 @@ const (
 
 var (
 	abilityNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]{0,127}$`)
-	mainAbilityJSONRe  = regexp.MustCompile(`"mainAbility"\s*:\s*"([A-Za-z_][A-Za-z0-9_.]*)"`)
-	mainAbilityKVRe    = regexp.MustCompile(`(?i)mainAbility\s*[:=]\s*([A-Za-z_][A-Za-z0-9_.]*)`)
+	mainAbilityJSONRe  = regexp.MustCompile(`"(?:mainAbility|mainElementName)"\s*:\s*"([A-Za-z_][A-Za-z0-9_.]*)"`)
+	mainAbilityKVRe    = regexp.MustCompile(`(?i)(?:mainAbility|mainElementName)\s*[:=]\s*([A-Za-z_][A-Za-z0-9_.]*)`)
 	safeRemoteDirRe    = regexp.MustCompile(`^/[A-Za-z0-9._/-]{1,240}$`)
 	harmonyBoundsRe    = regexp.MustCompile(`\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]`)
 	layoutDumpSeq      atomic.Uint64
@@ -305,7 +305,21 @@ func (c *Client) LaunchApp(ctx context.Context, udid, bundleName string) error {
 	if err != nil {
 		return fmt.Errorf("harmony launch %s (%s) on %s: %w (%s)", bundleName, ability, udid, err, summarizeOutput(out))
 	}
+	if softErr := detectHarmonyShellError(out); softErr != "" {
+		return fmt.Errorf("harmony launch %s (%s) on %s failed: %s", bundleName, ability, udid, softErr)
+	}
 	return nil
+}
+
+func detectHarmonyShellError(out []byte) string {
+	lower := strings.ToLower(string(out))
+	if strings.Contains(lower, "successfully") {
+		return ""
+	}
+	if strings.Contains(lower, "error:") || strings.Contains(lower, "failed to") || strings.Contains(lower, "fail:") {
+		return summarizeOutput(out)
+	}
+	return ""
 }
 
 func extractMainAbility(dump string) string {
@@ -334,6 +348,9 @@ func (c *Client) StopApp(ctx context.Context, udid, bundleName string) error {
 	if err != nil {
 		return fmt.Errorf("harmony stop %s on %s: %w (%s)", bundleName, udid, err, summarizeOutput(out))
 	}
+	if softErr := detectHarmonyShellError(out); softErr != "" {
+		return fmt.Errorf("harmony stop %s on %s failed: %s", bundleName, udid, softErr)
+	}
 	return nil
 }
 
@@ -349,6 +366,9 @@ func (c *Client) UninstallApp(ctx context.Context, udid, bundleName string) erro
 	out, err := c.runTimeout(ctx, c.commandTimeout, "-t", udid, "shell", "bm uninstall -n "+bundleName)
 	if err != nil {
 		return fmt.Errorf("harmony uninstall %s on %s: %w (%s)", bundleName, udid, err, summarizeOutput(out))
+	}
+	if softErr := detectHarmonyShellError(out); softErr != "" {
+		return fmt.Errorf("harmony uninstall %s on %s failed: %s", bundleName, udid, softErr)
 	}
 	return nil
 }

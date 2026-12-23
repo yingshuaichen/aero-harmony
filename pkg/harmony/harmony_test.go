@@ -312,7 +312,8 @@ func TestHarmonySession_CaptureFallbackAndDownstreamControls(t *testing.T) {
 		}
 	}
 
-	// 3. Downstream Touch click (scaled from 315,680 on 630x1360 -> 315,680 coded), longClick, swipe, keyEvent, textInject (with shell-injection characters!), device command
+	// 3. Downstream Touch click (scaled from 630x1360 coded viewport -> 1260x2720 physical device pixels),
+	// longClick, swipe, keyEvent, textInject (with shell-injection characters!), device command
 	// Click:
 	pipe.downCh <- protocol.EncodeTouchFrame(1000, protocol.TouchEvent{
 		Action: protocol.TouchActionDown, X: 200, Y: 300, ScreenWidth: 630, ScreenHeight: 1360,
@@ -352,14 +353,14 @@ func TestHarmonySession_CaptureFallbackAndDownstreamControls(t *testing.T) {
 	_ = ctx
 	waitDeadline := time.Now().Add(2 * time.Second)
 	wantSubstrings := []string{
-		"uitest uiInput click 202 301",
-		"uitest uiInput longClick 120 240",
-		"uitest uiInput swipe 300 1000 300 300 1200",
+		"uitest uiInput click 404 602",
+		"uitest uiInput longClick 240 480",
+		"uitest uiInput swipe 600 2000 600 600 1200",
 		"uitest uiInput keyEvent Home",
 		"uitest uiInput keyEvent Back",
 		"uitest uiInput keyEvent 16",
 		"uitest uiInput keyEvent 2054",
-		`uitest uiInput inputText 121 241 'Hi'\''$(id)'`,
+		`uitest uiInput inputText 242 482 'Hi'\''$(id)'`,
 		"uitest uiInput keyEvent 17",
 	}
 

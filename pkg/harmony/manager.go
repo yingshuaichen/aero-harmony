@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yingshuaichen/aero-harmony/pkg/protocol"
@@ -217,15 +219,18 @@ func (m *Manager) InspectStatus(ctx context.Context, serial string) (protocol.Ha
 	if activeSess != nil {
 		mode = activeSess.ControlMode()
 		daemonOK = mode == "daemon"
-		if daemonOK {
-			screenEngine = "uitest_daemon_stream"
-		}
+		screenEngine = activeSess.ScreenEngine()
 	} else {
+		if ResolveH264HelperBinary() != "" {
+			screenEngine = "external_h264"
+		}
 		probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		if dc, dErr := StartDaemonController(probeCtx, m.client, udid, DaemonConfig{}); dErr == nil {
 			daemonOK = true
 			mode = "daemon"
-			screenEngine = "uitest_daemon_stream"
+			if screenEngine == "snapshot_display" {
+				screenEngine = "uitest_daemon_stream"
+			}
 			_ = dc.Close()
 		}
 		cancel()
@@ -388,12 +393,26 @@ func (m *Manager) InputRef(ctx context.Context, serial, ref, expectedSnapshotID,
 			return rErr
 		}
 		fx, fy = el.CenterX, el.CenterY
-		_, _ = m.ExecuteAction(ctx, protocol.AutomationActionPayload{
-			Serial: udid,
-			Action: protocol.AutomationActionTap,
-			X:      fx,
-			Y:      fy,
-		})
+		// Only pre-tap in daemon mode; in CLI mode `uitest uiInput inputText fx fy` already taps (fx, fy).
+		if ctrl := m.controllerFor(udid); ctrl != nil && ctrl.Mode() == "daemon" {
+			if _, tapErr := m.ExecuteAction(ctx, protocol.AutomationActionPayload{
+				Serial: udid,
+				Action: protocol.AutomationActionTap,
+				X:      fx,
+				Y:      fy,
+			}); tapErr != nil {
+				return tapErr
+			}
+		}
+	} else if strings.TrimSpace(expectedSnapshotID) != "" {
+		fresh, dumpErr := m.DumpUI(ctx, udid)
+		if dumpErr != nil {
+			return dumpErr
+		}
+		if fresh.SnapshotID != strings.TrimSpace(expectedSnapshotID) {
+			return fmt.Errorf("%w: screen changed (expected %s, current %s); re-run ui-tree/dump_ui_hierarchy to inspect new popup or page",
+				protocol.ErrStaleSnapshot, expectedSnapshotID, fresh.SnapshotID)
+		}
 	}
 	_, err = m.ExecuteAction(ctx, protocol.AutomationActionPayload{
 		Serial: udid,
@@ -441,12 +460,10 @@ func (m *Manager) ExecuteAction(ctx context.Context, pl protocol.AutomationActio
 		if pl.DurationMs > 0 {
 			dx := float64(pl.EndX - pl.X)
 			dy := float64(pl.EndY - pl.Y)
-			dist := dx*dx + dy*dy
+			dist := math.Hypot(dx, dy)
 			if dist > 0 {
-				pxPerSec := int(float64(1000) * sqrtApprox(dist) / float64(pl.DurationMs))
-				if pxPerSec >= 200 && pxPerSec <= 15000 {
-					speed = pxPerSec
-				}
+				pxPerSec := int(math.Round(1000.0 * dist / float64(pl.DurationMs)))
+				speed = clampInt(pxPerSec, 200, 15000)
 			}
 		}
 		if err := ctrl.Swipe(ctx, pl.X, pl.Y, pl.EndX, pl.EndY, speed); err != nil {
@@ -567,19 +584,20 @@ func (m *Manager) StartStream(
 		}
 	}
 
-	var sess *Session
-	wrappedExit := func(exitErr error) {
+	var sessPtr atomic.Pointer[Session]
+	cleanupSession := func() {
+		cur := sessPtr.Load()
+		if cur == nil {
+			return
+		}
 		m.mu.Lock()
-		if m.sessions[udid] == sess {
+		if m.sessions[udid] == cur {
 			delete(m.sessions, udid)
 		}
 		m.mu.Unlock()
-		if onExit != nil {
-			onExit(exitErr)
-		}
 	}
 
-	sess, err = StartSession(ctx, SessionConfig{
+	sess, err := StartSession(ctx, SessionConfig{
 		SessionID:         pipe.SessionID(),
 		Serial:            udid,
 		PhysicalWidth:     physW,
@@ -588,16 +606,43 @@ func (m *Manager) StartStream(
 		Client:            m.client,
 		Pipe:              pipe,
 		EnableDaemonProbe: m.enableDaemonProbe,
-		OnExit:            wrappedExit,
+		OnClosed:          cleanupSession,
+		OnExit: func(exitErr error) {
+			cleanupSession()
+			if onExit != nil {
+				onExit(exitErr)
+			}
+		},
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	sessPtr.Store(sess)
 	m.mu.Lock()
-	m.sessions[udid] = sess
+	// Check if session already exited synchronously before registration.
+	if sess.ctx.Err() == nil {
+		m.sessions[udid] = sess
+	}
 	m.mu.Unlock()
 	return sess, nil
+}
+
+// Close stops all active HarmonyOS streaming sessions tracked by this Manager.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	active := make([]*Session, 0, len(m.sessions))
+	for k, s := range m.sessions {
+		if s != nil {
+			active = append(active, s)
+		}
+		delete(m.sessions, k)
+	}
+	m.mu.Unlock()
+	for _, s := range active {
+		_ = s.Stop()
+	}
+	return nil
 }
 
 // ListApps enumerates installed HarmonyOS bundles.
@@ -660,11 +705,19 @@ func (m *Manager) DumpLogs(ctx context.Context, serial string, maxLines int, fil
 	if err != nil {
 		return nil, err
 	}
-	lines, err := m.client.DumpHilog(ctx, udid, maxLines*2)
+	f := strings.TrimSpace(filter)
+	fetchLimit := maxLines
+	if fetchLimit <= 0 {
+		fetchLimit = 200
+	}
+	if f != "" {
+		// Fetch a wider window before filtering so matching lines are not truncated away.
+		fetchLimit = max(fetchLimit*8, 1000)
+	}
+	lines, err := m.client.DumpHilog(ctx, udid, fetchLimit)
 	if err != nil {
 		return nil, err
 	}
-	f := strings.TrimSpace(filter)
 	if f != "" {
 		lowerF := strings.ToLower(f)
 		filtered := make([]string, 0, len(lines))
@@ -692,7 +745,7 @@ func (m *Manager) ListFiles(ctx context.Context, serial, remoteDir string) ([]pr
 		dir = DefaultRemoteDownloadDir
 	}
 	cleaned := path.Clean(dir)
-	if !strings.HasPrefix(cleaned, "/") || strings.Contains(dir, "..") || strings.ContainsAny(dir, "\x00\r\n") {
+	if !strings.HasPrefix(cleaned, "/") || hasPathTraversalSegment(dir) || strings.ContainsAny(dir, "\x00\r\n") {
 		return nil, fmt.Errorf("harmony list files: invalid remote path %q", remoteDir)
 	}
 	out, err := m.client.ShellCommand(ctx, udid, "ls -la "+shellSingleQuote(cleaned))
@@ -860,15 +913,4 @@ func parsePOSIXLSOutput(baseDir, raw string) []protocol.DeviceFileEntry {
 		out = []protocol.DeviceFileEntry{}
 	}
 	return out
-}
-
-func sqrtApprox(v float64) float64 {
-	if v <= 0 {
-		return 0
-	}
-	x := v
-	for i := 0; i < 12; i++ {
-		x = 0.5 * (x + v/x)
-	}
-	return x
 }

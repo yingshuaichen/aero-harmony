@@ -2,6 +2,7 @@ package harmony
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -79,9 +80,13 @@ func StreamExternalH264Helper(
 
 // PumpLengthPrefixedH264 reads `[uint32 BE len][Annex-B H.264 NALU]` units from r and encodes
 // them into aero-harmony 12-byte wire frames (`FrameVideoConfig`, `FrameVideoKeyframe`, `FrameVideoPFrame`).
+// Handles both separated SPS/PPS packets and combined SPS+PPS+IDR Access Units seamlessly so
+// WebCodecs decoders always receive a complete merged SPS+PPS config frame prior to keyframes.
 func PumpLengthPrefixedH264(ctx context.Context, r io.Reader, sendFrame func(frame []byte) error) error {
 	br := bufio.NewReaderSize(r, 256*1024)
 	var lenBuf [4]byte
+	var cachedSPS, cachedPPS, lastEmittedConfig []byte
+
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -98,36 +103,125 @@ func PumpLengthPrefixedH264(ctx context.Context, r io.Reader, sendFrame func(fra
 			return err
 		}
 
-		frameType := classifyAnnexBFrameType(payload)
 		tsUs := uint64(time.Now().UnixMicro())
-		if err := sendFrame(protocol.EncodeVideoFrame(frameType, 0, tsUs, payload)); err != nil {
-			return err
+		nalus := splitAnnexBNALUs(payload)
+		if len(nalus) == 0 {
+			ft := classifyAnnexBFrameType(payload)
+			if err := sendFrame(protocol.EncodeVideoFrame(ft, 0, tsUs, payload)); err != nil {
+				return err
+			}
+			continue
+		}
+
+		var videoBuf bytes.Buffer
+		hasIDR := false
+		hasNonConfig := false
+		configUpdated := false
+
+		for _, nalu := range nalus {
+			nt := annexBNALType(nalu)
+			switch nt {
+			case 7: // SPS
+				if !bytes.Equal(cachedSPS, nalu) {
+					cachedSPS = bytes.Clone(nalu)
+					configUpdated = true
+				}
+			case 8: // PPS
+				if !bytes.Equal(cachedPPS, nalu) {
+					cachedPPS = bytes.Clone(nalu)
+					configUpdated = true
+				}
+			case 5: // IDR slice
+				hasIDR = true
+				hasNonConfig = true
+				videoBuf.Write(nalu)
+			default:
+				hasNonConfig = true
+				videoBuf.Write(nalu)
+			}
+		}
+
+		if len(cachedSPS) > 0 && len(cachedPPS) > 0 {
+			mergedCfg := make([]byte, 0, len(cachedSPS)+len(cachedPPS))
+			mergedCfg = append(mergedCfg, cachedSPS...)
+			mergedCfg = append(mergedCfg, cachedPPS...)
+			if configUpdated || !bytes.Equal(lastEmittedConfig, mergedCfg) {
+				lastEmittedConfig = mergedCfg
+				if err := sendFrame(protocol.EncodeVideoFrame(protocol.FrameVideoConfig, 0, tsUs, mergedCfg)); err != nil {
+					return err
+				}
+			}
+		} else if len(cachedSPS) > 0 && hasIDR && !bytes.Equal(lastEmittedConfig, cachedSPS) {
+			// Fallback when stream omits PPS before first IDR: emit SPS so downstream isn't starved.
+			lastEmittedConfig = bytes.Clone(cachedSPS)
+			if err := sendFrame(protocol.EncodeVideoFrame(protocol.FrameVideoConfig, 0, tsUs, cachedSPS)); err != nil {
+				return err
+			}
+		} else if !hasNonConfig {
+			// Wait for PPS to pair with SPS before emitting merged VideoConfig.
+			continue
+		}
+
+		if hasNonConfig && videoBuf.Len() > 0 {
+			ft := protocol.FrameVideoPFrame
+			if hasIDR {
+				ft = protocol.FrameVideoKeyframe
+			}
+			if err := sendFrame(protocol.EncodeVideoFrame(ft, 0, tsUs, videoBuf.Bytes())); err != nil {
+				return err
+			}
 		}
 	}
+}
+
+func splitAnnexBNALUs(annexB []byte) [][]byte {
+	var starts []int
+	for i := 0; i < len(annexB)-3; i++ {
+		if annexB[i] == 0 && annexB[i+1] == 0 {
+			if annexB[i+2] == 1 {
+				starts = append(starts, i)
+				i += 2
+			} else if i+3 < len(annexB) && annexB[i+2] == 0 && annexB[i+3] == 1 {
+				starts = append(starts, i)
+				i += 3
+			}
+		}
+	}
+	if len(starts) == 0 {
+		return nil
+	}
+	out := make([][]byte, 0, len(starts))
+	for i, st := range starts {
+		end := len(annexB)
+		if i+1 < len(starts) {
+			end = starts[i+1]
+		}
+		if end > st {
+			out = append(out, annexB[st:end])
+		}
+	}
+	return out
+}
+
+func annexBNALType(nalu []byte) byte {
+	if len(nalu) >= 4 && nalu[0] == 0 && nalu[1] == 0 && nalu[2] == 1 {
+		return nalu[3] & 0x1f
+	}
+	if len(nalu) >= 5 && nalu[0] == 0 && nalu[1] == 0 && nalu[2] == 0 && nalu[3] == 1 {
+		return nalu[4] & 0x1f
+	}
+	return 0
 }
 
 func classifyAnnexBFrameType(annexB []byte) protocol.FrameType {
 	hasConfig := false
 	hasIDR := false
-	for i := 0; i < len(annexB)-3; i++ {
-		if annexB[i] == 0 && annexB[i+1] == 0 {
-			var naluIdx int
-			if annexB[i+2] == 1 {
-				naluIdx = i + 3
-			} else if i+4 < len(annexB) && annexB[i+2] == 0 && annexB[i+3] == 1 {
-				naluIdx = i + 4
-			} else {
-				continue
-			}
-			if naluIdx < len(annexB) {
-				nalType := annexB[naluIdx] & 0x1f
-				switch nalType {
-				case 7, 8: // SPS / PPS
-					hasConfig = true
-				case 5: // IDR keyframe
-					hasIDR = true
-				}
-			}
+	for _, nalu := range splitAnnexBNALUs(annexB) {
+		switch annexBNALType(nalu) {
+		case 7, 8:
+			hasConfig = true
+		case 5:
+			hasIDR = true
 		}
 	}
 	if hasIDR {

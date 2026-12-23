@@ -4,11 +4,12 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -63,7 +64,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	ver := strings.TrimSpace(cfg.Version)
 	if ver == "" {
-		ver = "0.1.0"
+		ver = "0.3.0"
 	}
 	mcpSrv := cfg.MCPServer
 	if mcpSrv == nil {
@@ -84,16 +85,75 @@ func New(cfg Config) (*Server, error) {
 // Pool returns the underlying multi-tab hardware stream pool.
 func (s *Server) Pool() *streampool.Pool { return s.pool }
 
-// Close tears down all active shared hardware streams.
+// Close tears down all active shared hardware streams and managed resources.
 func (s *Server) Close() error {
+	var firstErr error
 	if s.pool != nil {
-		return s.pool.Close()
+		if err := s.pool.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if s.mgr != nil {
+		if err := s.mgr.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") && !isAllowedLocalRequest(r) {
+		writeErr(w, http.StatusForbidden, "cross-origin request blocked")
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func isAllowedOrigin(origin, reqHost string) bool {
+	if strings.TrimSpace(origin) == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	h := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func isAllowedLocalRequest(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		if !isAllowedOrigin(origin, r.Host) {
+			return false
+		}
+		// Reject browser simple-request CSRF (e.g. fetch mode:'no-cors' with text/plain) on state-changing APIs.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+			if !strings.HasPrefix(ct, "application/json") {
+				return false
+			}
+		}
+	}
+	// Block cross-site Sec-Fetch-Site requests from external websites.
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+		return false
+	}
+	return true
+}
+
+func allowedWSOriginPatterns(reqHost string) []string {
+	patterns := []string{"localhost:*", "127.0.0.1:*", "[::1]:*", "localhost", "127.0.0.1", "[::1]"}
+	if h := strings.TrimSpace(reqHost); h != "" {
+		patterns = append(patterns, h)
+		if hostOnly, _, err := net.SplitHostPort(h); err == nil && hostOnly != "" {
+			patterns = append(patterns, hostOnly+":*", hostOnly)
+		}
+	}
+	return patterns
 }
 
 func (s *Server) registerRoutes() {
@@ -298,7 +358,7 @@ func (s *Server) handleDeviceStreamWS(w http.ResponseWriter, r *http.Request) {
 	readOnly := strings.EqualFold(r.URL.Query().Get("readonly"), "true") || r.URL.Query().Get("readonly") == "1"
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
+		OriginPatterns: allowedWSOriginPatterns(r.Host),
 	})
 	if err != nil {
 		return
@@ -344,14 +404,10 @@ func (p *wsStreamPipe) RecvBinaryFrame(ctx context.Context) ([]byte, error) {
 }
 
 func (p *wsStreamPipe) Close() error {
-	var err error
 	p.once.Do(func() {
-		err = p.conn.Close(websocket.StatusNormalClosure, "closed")
+		_ = p.conn.CloseNow()
 	})
-	if errors.Is(err, context.Canceled) {
-		return nil
-	}
-	return err
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

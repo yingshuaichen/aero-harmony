@@ -97,7 +97,7 @@ type Server struct {
 // NewServer constructs a HarmonyOS NEXT MCP Server backed by `backend`.
 func NewServer(version string, backend Backend) *Server {
 	if strings.TrimSpace(version) == "" {
-		version = "0.1.0"
+		version = "0.3.0"
 	}
 	return &Server{
 		version: version,
@@ -303,6 +303,9 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if ref != "" {
 			el, err := s.backend.TapRef(ctx, serial, ref, expectedSnap)
 			if err != nil {
+				if errors.Is(err, protocol.ErrStaleSnapshot) {
+					return errToolResult("STALE_SNAPSHOT: " + err.Error())
+				}
 				return errToolResult(err.Error())
 			}
 			return jsonToolResult(map[string]any{"ok": true, "tapped": el})
@@ -369,13 +372,16 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		return jsonToolResult(map[string]any{"ok": true, "message": res.Message})
 
 	case "input_text":
-		text := strArg(args, "text")
+		text, _ := args["text"].(string)
 		if text == "" {
 			return errToolResult("input_text requires non-empty `text`")
 		}
 		ref := strArg(args, "ref")
 		expectedSnap := strArg(args, "expectedSnapshotId")
 		if err := s.backend.InputRef(ctx, serial, ref, expectedSnap, text); err != nil {
+			if errors.Is(err, protocol.ErrStaleSnapshot) {
+				return errToolResult("STALE_SNAPSHOT: " + err.Error())
+			}
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(map[string]any{"ok": true})
