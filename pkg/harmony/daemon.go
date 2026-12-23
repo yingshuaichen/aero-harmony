@@ -255,6 +255,7 @@ type DaemonConfig struct {
 type DaemonController struct {
 	client     *Client
 	serial     string
+	localAddr  string
 	localSpec  string
 	remoteSpec string
 	ownsFport  bool
@@ -268,6 +269,14 @@ type DaemonController struct {
 	closed bool
 }
 
+// LocalAddr returns the local host:port forwarded to the device's uitest daemon (empty if unavailable).
+func (d *DaemonController) LocalAddr() string {
+	if d == nil {
+		return ""
+	}
+	return d.localAddr
+}
+
 // DialDaemonController connects to an already-listening `uitest` RPC endpoint (useful for unit tests or pre-forwarded ports).
 func DialDaemonController(ctx context.Context, addr string, timeout time.Duration) (*DaemonController, error) {
 	if timeout <= 0 {
@@ -279,6 +288,7 @@ func DialDaemonController(ctx context.Context, addr string, timeout time.Duratio
 		return nil, fmt.Errorf("%w: dial %s: %v", ErrDaemonUnavailable, addr, err)
 	}
 	dc := &DaemonController{
+		localAddr:  addr,
 		rpcTimeout: defaultDaemonRPCTimeout,
 		sessionID:  1,
 		conn:       conn,
@@ -355,6 +365,7 @@ func StartDaemonController(ctx context.Context, client *Client, serial string, c
 	dc := &DaemonController{
 		client:     client,
 		serial:     serial,
+		localAddr:  addr,
 		localSpec:  localSpec,
 		remoteSpec: remoteSpec,
 		ownsFport:  true,
@@ -656,6 +667,14 @@ func (h *HybridController) Mode() string {
 
 func (h *HybridController) SupportsRealtimeDrag() bool {
 	return h.currentDaemon() != nil
+}
+
+// DaemonLocalAddr returns the forwarded loopback TCP address of the active uitest daemon if attached.
+func (h *HybridController) DaemonLocalAddr() string {
+	if d := h.currentDaemon(); d != nil {
+		return d.LocalAddr()
+	}
+	return ""
 }
 
 func (h *HybridController) runWithFallback(daemonFn func(*DaemonController) error, cliFn func() error) error {

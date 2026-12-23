@@ -570,6 +570,47 @@ func (s *Session) runFrameEmitLoop() {
 func (s *Session) runCaptureLoop() {
 	defer s.wg.Done()
 
+	// Priority 0: Optional external AVScreenCapture H.264 Annex-B helper (30–60fps WebCodecs GPU).
+	if s.captureInterval == 0 {
+		if h264Bin := ResolveH264HelperBinary(); h264Bin != "" {
+			s.mu.RLock()
+			q := s.quality
+			s.mu.RUnlock()
+			_ = StreamExternalH264Helper(s.ctx, h264Bin, s.serial, q, func(frame []byte) error {
+				return s.sendFrame(s.ctx, frame)
+			})
+			if s.ctx.Err() != nil {
+				return
+			}
+		}
+	}
+
+	// Priority 1: Zero-install `uitest start-daemon` push-mode JPEG stream (`startCaptureScreen`),
+	// bypassing per-frame `hdc` process spawning and `/data/local/tmp` disk I/O.
+	if s.captureInterval == 0 && s.controller != nil {
+		if daemonAddr := s.controller.DaemonLocalAddr(); daemonAddr != "" {
+			_ = StreamDaemonScreen(s.ctx, daemonAddr, DaemonStreamOptions{Scale: 0.75}, func(jpegBytes []byte) error {
+				if !s.disableSmartFPS && s.shouldSkipDuplicateFrame(jpegBytes) {
+					return nil
+				}
+				s.mu.RLock()
+				opts := captureOptsForQuality(s.quality)
+				s.mu.RUnlock()
+				if opts.MaxSize > 0 || opts.JPEGQuality > 0 {
+					if resized, rErr := OptimizeJPEGFrame(jpegBytes, opts); rErr == nil && len(resized) > 0 {
+						jpegBytes = resized
+					}
+				}
+				s.frameQueue.Push(jpegBytes)
+				return nil
+			})
+			if s.ctx.Err() != nil {
+				return
+			}
+		}
+	}
+
+	// Priority 2 (universal fallback): Smart-FPS `snapshot_display` / `uitest screenCap` capture loop.
 	consecutiveFailures := 0
 	for {
 		if s.ctx.Err() != nil {
