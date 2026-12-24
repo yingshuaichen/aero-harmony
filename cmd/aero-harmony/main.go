@@ -23,7 +23,7 @@ import (
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=0.3.0".
-var version = "0.3.0"
+var version = "0.3.1"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -169,10 +169,11 @@ func runServe(ctx context.Context, args []string) int {
 func runMCP(ctx context.Context, args []string) int {
 	if len(args) > 0 && strings.EqualFold(args[0], "install") {
 		fs := flag.NewFlagSet("aero-harmony mcp install", flag.ContinueOnError)
-		client := fs.String("client", "print", "Target client: codex | claude-code | claude-desktop | antigravity | cursor | trae | print")
+		client := fs.String("client", "print", "Target client: "+mcp.SupportedMCPClients)
 		configPath := fs.String("config", "", "Explicit target MCP JSON config file path")
 		name := fs.String("name", "aero-harmony", "Entry name under mcpServers")
 		dryRun := fs.Bool("dry-run", false, "Preview without modifying files")
+		useNPX := fs.Bool("npx", false, "Register portable 'npx -y aero-harmony mcp' command instead of absolute binary path")
 		if err := fs.Parse(args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
@@ -184,6 +185,7 @@ func runMCP(ctx context.Context, args []string) int {
 			ConfigPath: *configPath,
 			Name:       *name,
 			DryRun:     *dryRun,
+			UseNPX:     *useNPX,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "aero-harmony mcp install: %v\n", err)
@@ -213,11 +215,11 @@ func runMCP(ctx context.Context, args []string) int {
 
 func runSkill(args []string) int {
 	if len(args) == 0 || !strings.EqualFold(args[0], "install") {
-		fmt.Fprintln(os.Stderr, "usage: aero-harmony skill install --target <codex|claude-code|antigravity|cursor|trae|dir> [--dir <path>]")
+		fmt.Fprintln(os.Stderr, "usage: aero-harmony skill install --target <"+mcp.SupportedSkillTargets+"> [--dir <path>]")
 		return 2
 	}
 	fs := flag.NewFlagSet("aero-harmony skill install", flag.ContinueOnError)
-	target := fs.String("target", "", "Target AI tool: codex | claude-code | antigravity | cursor | trae | dir")
+	target := fs.String("target", "", "Target AI tool: "+mcp.SupportedSkillTargets)
 	dir := fs.String("dir", "", "Target directory when --target=dir")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
@@ -707,8 +709,8 @@ func printUsage() {
 Usage:
   aero-harmony up [--listen 127.0.0.1:8787] [--no-open]   Start multi-tab Web Remote, ArkUI/ArkWeb Inspector & HTTP MCP
   aero-harmony mcp [--direct]                              Run stdio MCP Server (auto-shares running 'up' pool)
-  aero-harmony mcp install --client <codex|claude-code|claude-desktop|antigravity|cursor|trae|print>
-  aero-harmony skill install --target <codex|claude-code|antigravity|cursor|trae|dir>
+  aero-harmony mcp install --client <cursor|claude-code|codex|antigravity|trae|trae-cn|windsurf|vscode|cline|roo-code|kiro|gemini-cli|qwen-code|opencode|cherry-studio|print> [--npx]
+  aero-harmony skill install --target <codex|claude-code|antigravity|cursor|trae|windsurf|gemini-cli|qwen-code|opencode|agents|dir>
 
 Device & Automation CLI:
   aero-harmony doctor [--json]                             Diagnose hdc, DevEco SDK, USB trust & uitest daemon

@@ -1,0 +1,22 @@
+{
+  "name": "aero-harmony-darwin-x64",
+  "version": "0.3.1",
+  "description": "Precompiled aero-harmony binary for macOS Intel (x64)",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/yingshuaichen/aero-harmony",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yingshuaichen/aero-harmony.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin",
+    "LICENSE"
+  ],
+  "preferUnplugged": true
+}

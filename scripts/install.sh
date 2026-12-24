@@ -1,63 +1,81 @@
 #!/usr/bin/env sh
-# One-line installer for aero-harmony (macOS & Linux, arm64 / amd64) with SHA-256 verification.
+# One-line installer for aero-harmony (macOS & Linux, arm64 / amd64) with SHA-256 verification
+# and automatic China mirror fallback (gh-proxy.com).
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/yingshuaichen/aero-harmony/main/scripts/install.sh | sh
-#   AERO_HARMONY_VERSION=v0.2.0 sh install.sh
+#   AERO_HARMONY_VERSION=v0.3.1 sh install.sh
+#   AERO_HARMONY_MIRROR=https://gh-proxy.com/https://github.com sh install.sh
 
 set -eu
 
 REPO="${AERO_HARMONY_REPO:-yingshuaichen/aero-harmony}"
 INSTALL_DIR="${AERO_HARMONY_INSTALL_DIR:-$HOME/.local/bin}"
+FALLBACK_VERSION="v0.3.1"
+CN_MIRROR_HOST="${AERO_HARMONY_MIRROR:-https://gh-proxy.com/https://github.com}"
+CN_MIRROR_HOST="${CN_MIRROR_HOST%/}"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 
 case "${OS}" in
   darwin|linux) ;;
-  *)
-    echo "[aero-harmony] unsupported OS: ${OS}" >&2
-    exit 1
-    ;;
+  *) echo "[aero-harmony] unsupported OS: ${OS}" >&2; exit 1 ;;
 esac
 
 case "${ARCH}" in
   x86_64|amd64) ARCH="amd64" ;;
   arm64|aarch64) ARCH="arm64" ;;
-  *)
-    echo "[aero-harmony] unsupported architecture: ${ARCH}" >&2
-    exit 1
-    ;;
+  *) echo "[aero-harmony] unsupported architecture: ${ARCH}" >&2; exit 1 ;;
 esac
+
+resolve_tag_from_redirect() {
+  url="$1"
+  final="$(curl -fsSL --connect-timeout 6 --max-time 15 -o /dev/null -w '%{url_effective}' "${url}" 2>/dev/null || true)"
+  case "${final}" in
+    */releases/tag/*) printf '%s' "${final##*/tag/}" ;;
+    *) printf '' ;;
+  esac
+}
 
 if [ -n "${AERO_HARMONY_VERSION:-}" ]; then
   TAG="${AERO_HARMONY_VERSION}"
 else
-  # Prefer GitHub web redirect (no 60 req/hr unauthenticated API rate limit).
-  FINAL_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
-  case "${FINAL_URL}" in
-    */releases/tag/*) TAG="${FINAL_URL##*/tag/}" ;;
-    *) TAG="" ;;
-  esac
+  TAG="$(resolve_tag_from_redirect "https://github.com/${REPO}/releases/latest")"
   if [ -z "${TAG}" ]; then
-    TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    TAG="$(curl -fsSL --connect-timeout 6 --max-time 15 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
+      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  fi
+  if [ -z "${TAG}" ]; then
+    TAG="$(resolve_tag_from_redirect "${CN_MIRROR_HOST}/${REPO}/releases/latest")"
+  fi
+  if [ -z "${TAG}" ]; then
+    TAG="${FALLBACK_VERSION}"
+    echo "[aero-harmony] network lookup timed out; falling back to ${TAG}"
   fi
 fi
 
-if [ -z "${TAG}" ]; then
-  echo "[aero-harmony] failed to resolve latest release tag from github.com/${REPO}" >&2
-  exit 1
-fi
-
 ARCHIVE="aero-harmony-${TAG}-${OS}-${ARCH}.tar.gz"
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+OFFICIAL_BASE="https://github.com/${REPO}/releases/download/${TAG}"
+MIRROR_BASE="${CN_MIRROR_HOST}/${REPO}/releases/download/${TAG}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
+download_with_fallback() {
+  rel="$1"
+  dest="$2"
+  if [ -n "${AERO_HARMONY_MIRROR:-}" ]; then
+    curl -fsSL --connect-timeout 10 --max-time 120 "${MIRROR_BASE}/${rel}" -o "${dest}" \
+      || curl -fsSL --connect-timeout 10 --max-time 120 "${OFFICIAL_BASE}/${rel}" -o "${dest}"
+  else
+    curl -fsSL --connect-timeout 10 --max-time 120 "${OFFICIAL_BASE}/${rel}" -o "${dest}" \
+      || curl -fsSL --connect-timeout 10 --max-time 120 "${MIRROR_BASE}/${rel}" -o "${dest}"
+  fi
+}
+
 echo "[aero-harmony] downloading ${ARCHIVE}..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+download_with_fallback "${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
+download_with_fallback "SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
 
 EXPECTED="$(grep " ${ARCHIVE}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' | head -n 1 || true)"
 if [ -z "${EXPECTED}" ]; then
@@ -75,17 +93,20 @@ if [ "${ACTUAL}" != "${EXPECTED}" ]; then
 fi
 
 tar -C "${TMP_DIR}" -xzf "${TMP_DIR}/${ARCHIVE}"
+BIN_SRC="$(find "${TMP_DIR}" -maxdepth 3 -type f -name "aero-harmony" | head -n 1 || true)"
+if [ -z "${BIN_SRC}" ]; then
+  echo "[aero-harmony] archive missing aero-harmony binary" >&2
+  exit 1
+fi
 mkdir -p "${INSTALL_DIR}"
-install -m 0755 "${TMP_DIR}/aero-harmony" "${INSTALL_DIR}/aero-harmony"
+install -m 0755 "${BIN_SRC}" "${INSTALL_DIR}/aero-harmony"
 
 echo "[aero-harmony] installed ${TAG} -> ${INSTALL_DIR}/aero-harmony"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
-  *)
-    echo "[aero-harmony] add to your shell profile: export PATH=\"${INSTALL_DIR}:\$PATH\""
-    ;;
+  *) echo "[aero-harmony] add to your shell profile: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
 esac
 echo "[aero-harmony] next steps:"
 echo "  aero-harmony doctor"
 echo "  aero-harmony up"
-echo "  aero-harmony mcp install --client codex"
+echo "  aero-harmony mcp install --client cursor"

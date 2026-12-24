@@ -2,3 +2,7 @@ bin/
 *.test
 *.out
 .DS_Store
+packages/npm/platforms/*/bin/
+packages/npm/platforms/*/LICENSE
+packages/npm/aero-harmony/LICENSE
+packages/npm/aero-harmony/checksums.json

@@ -35,11 +35,29 @@
 
 ## 快速上手
 
-### 1. 一键安装或源码编译
+### 1. 多种安装方式（`npx` / Homebrew / Scoop / 一键脚本 / Go）
 
 ```bash
-# macOS / Linux（内置 SHA-256 校验）
+# 方式 A：npx 零安装直启
+npx -y aero-harmony up
+# 国内加速源：
+npx --registry=https://registry.npmmirror.com -y aero-harmony up
+
+# 方式 B：Homebrew（macOS / Linux）
+brew install yingshuaichen/tap/aero-harmony
+
+# 方式 C：Windows Scoop
+scoop bucket add aerotest https://github.com/yingshuaichen/scoop-bucket
+scoop install aero-harmony
+
+# 方式 D：一键脚本（macOS / Linux，内置 SHA-256 校验与国内镜像自动兜底）
 curl -fsSL https://raw.githubusercontent.com/yingshuaichen/aero-harmony/main/scripts/install.sh | sh
+
+# 方式 E：Windows PowerShell
+irm https://raw.githubusercontent.com/yingshuaichen/aero-harmony/main/scripts/install.ps1 | iex
+
+# 方式 F：Go 直接安装（国内可配 GOPROXY=https://goproxy.cn,direct）
+go install github.com/yingshuaichen/aero-harmony/cmd/aero-harmony@latest
 ```
 
 或从源码零依赖编译（仅需 Go 1.24+，零 CGO）：
@@ -53,25 +71,39 @@ make build
 ### 2. 启动多标签 Web 远控台、ArkUI/ArkWeb 检视器与 HTTP MCP
 
 ```bash
-./bin/aero-harmony up
+npx -y aero-harmony up
 # 自动打开 http://127.0.0.1:8787
 #   - 多标签共享流池 + 多机 Grid Wall 监控墙 + WebM 录屏
 #   - 右侧内置 #E1 ArkUI 控件树高亮器 + ArkWeb H5 CDP 控制台
 #   - 同时在 http://127.0.0.1:8787/api/v1/mcp 暴露 Streamable HTTP MCP
 ```
 
-### 3. 一行接入 AI 编程工具（Codex / Claude Code / Cursor / Trae / Antigravity）
+### 3. 一行接入国内外主流 AI 编程工具与 MCP 客户端
 
 ```bash
-# 自动备份原有配置并写入 aero-harmony MCP
-aero-harmony mcp install --client codex
-aero-harmony mcp install --client claude-code
-aero-harmony mcp install --client cursor
-aero-harmony mcp install --client trae
-aero-harmony mcp install --client antigravity
+# 支持：cursor | claude-code | claude-desktop | codex | antigravity | trae | trae-cn |
+#      windsurf | vscode | cline | roo-code | kiro | gemini-cli | qwen-code | opencode | cherry-studio
+npx -y aero-harmony mcp install --client cursor --npx
+npx -y aero-harmony mcp install --client claude-code --npx
+npx -y aero-harmony mcp install --client trae-cn --npx
+npx -y aero-harmony mcp install --client antigravity --npx
+npx -y aero-harmony mcp install --client windsurf --npx
 
-# 安装官方 SKILL.md，让 AI 熟练使用 #E1 索引、STALE_SNAPSHOT 护栏与 ArkWeb CDP
-aero-harmony skill install --target codex
+# 安装官方 SKILL.md（支持 codex | claude-code | antigravity | cursor | trae | windsurf | gemini-cli | qwen-code | opencode | agents | dir）
+npx -y aero-harmony skill install --target agents
+```
+
+也可直接复制零安装 MCP JSON 粘贴到任意客户端（Cursor、Claude Desktop、Trae / Trae CN、Windsurf、Cline、Cherry Studio 等）：
+
+```json
+{
+  "mcpServers": {
+    "aero-harmony": {
+      "command": "npx",
+      "args": ["-y", "aero-harmony", "mcp"]
+    }
+  }
+}
 ```
 
 ### 4. 日常 CLI 与 CI 自动化命令

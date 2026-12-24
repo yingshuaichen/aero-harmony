@@ -41,11 +41,28 @@ Driving real **HarmonyOS NEXT (API 12+)** devices for everyday development, CI r
 
 ## Quick Start
 
-### 1. One-Line Install or Build from Source
+### 1. Install via `npx` / Homebrew / Scoop / One-Line Script / Go
 
 ```bash
-# macOS & Linux (with SHA-256 verification)
+# Option A: Zero-install via npx
+npx -y aero-harmony up
+# China mirror: npx --registry=https://registry.npmmirror.com -y aero-harmony up
+
+# Option B: Homebrew (macOS & Linux)
+brew install yingshuaichen/tap/aero-harmony
+
+# Option C: Scoop (Windows)
+scoop bucket add aerotest https://github.com/yingshuaichen/scoop-bucket
+scoop install aero-harmony
+
+# Option D: One-line script (macOS / Linux, SHA-256 verified + auto China mirror fallback)
 curl -fsSL https://raw.githubusercontent.com/yingshuaichen/aero-harmony/main/scripts/install.sh | sh
+
+# Option E: Windows PowerShell
+irm https://raw.githubusercontent.com/yingshuaichen/aero-harmony/main/scripts/install.ps1 | iex
+
+# Option F: Go install (requires Go 1.24+)
+go install github.com/yingshuaichen/aero-harmony/cmd/aero-harmony@latest
 ```
 
 Or build from source (requires Go 1.24+, zero CGO):
@@ -59,25 +76,39 @@ make build
 ### 2. Launch Multi-Tab Web Remote, ArkUI/ArkWeb Inspector &amp; HTTP MCP
 
 ```bash
-./bin/aero-harmony up
+npx -y aero-harmony up
 # Opens http://127.0.0.1:8787
 #   - Shared Multi-Tab Stream Pool + Multi-Device Grid Wall + WebM Recording
 #   - Live #E1 ArkUI Inspector & ArkWeb H5 CDP Console
 #   - Streamable HTTP MCP endpoint at http://127.0.0.1:8787/api/v1/mcp
 ```
 
-### 3. Connect AI Coding Agents (`Codex` / `Claude Code` / `Cursor` / `Trae` / `Antigravity`)
+### 3. Connect AI Coding Agents (Global &amp; Domestic MCP Clients)
 
 ```bash
-# Auto-backup existing config and register aero-harmony MCP
-aero-harmony mcp install --client codex
-aero-harmony mcp install --client claude-code
-aero-harmony mcp install --client cursor
-aero-harmony mcp install --client trae
-aero-harmony mcp install --client antigravity
+# Supported clients: cursor | claude-code | claude-desktop | codex | antigravity | trae | trae-cn |
+#                    windsurf | vscode | cline | roo-code | kiro | gemini-cli | qwen-code | opencode | cherry-studio
+npx -y aero-harmony mcp install --client cursor --npx
+npx -y aero-harmony mcp install --client claude-code --npx
+npx -y aero-harmony mcp install --client trae-cn --npx
+npx -y aero-harmony mcp install --client antigravity --npx
+npx -y aero-harmony mcp install --client windsurf --npx
 
-# Install the official SKILL.md teaching agents #E1 refs, STALE_SNAPSHOT & ArkWeb CDP
-aero-harmony skill install --target codex
+# Install official SKILL.md (codex | claude-code | antigravity | cursor | trae | windsurf | gemini-cli | qwen-code | opencode | agents | dir)
+npx -y aero-harmony skill install --target agents
+```
+
+Or paste the zero-install MCP JSON directly:
+
+```json
+{
+  "mcpServers": {
+    "aero-harmony": {
+      "command": "npx",
+      "args": ["-y", "aero-harmony", "mcp"]
+    }
+  }
+}
 ```
 
 ### 4. Everyday CLI &amp; CI Commands
