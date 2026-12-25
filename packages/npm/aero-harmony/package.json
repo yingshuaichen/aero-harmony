@@ -1,6 +1,6 @@
 {
   "name": "aero-harmony",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Pure-Go HarmonyOS NEXT (API 12+) control engine: zero-install uitest daemon RPC, multi-tab Web remote, ArkWeb CDP, CLI & 23-tool MCP server",
   "license": "AGPL-3.0-only",
   "homepage": "https://github.com/yingshuaichen/aero-harmony",
@@ -37,9 +37,9 @@
     "aerotest"
   ],
   "optionalDependencies": {
-    "aero-harmony-darwin-arm64": "0.3.1",
-    "aero-harmony-darwin-x64": "0.3.1",
-    "aero-harmony-linux-x64": "0.3.1",
-    "aero-harmony-linux-arm64": "0.3.1"
+    "aero-harmony-darwin-arm64": "0.3.2",
+    "aero-harmony-darwin-x64": "0.3.2",
+    "aero-harmony-linux-x64": "0.3.2",
+    "aero-harmony-linux-arm64": "0.3.2"
   }
 }

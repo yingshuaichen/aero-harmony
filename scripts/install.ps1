@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 
 $Repo = if ($env:AERO_HARMONY_REPO) { $env:AERO_HARMONY_REPO } else { "yingshuaichen/aero-harmony" }
 $InstallDir = if ($env:AERO_HARMONY_INSTALL_DIR) { $env:AERO_HARMONY_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }
-$FallbackVersion = "v0.3.1"
+$FallbackVersion = "v0.3.2"
 $MirrorHost = if ($env:AERO_HARMONY_MIRROR) { $env:AERO_HARMONY_MIRROR.TrimEnd("/") } else { "https://gh-proxy.com/https://github.com" }
 $Arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") { "arm64" } else { "amd64" }
 

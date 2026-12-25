@@ -1,5 +1,5 @@
 BINARY := bin/aero-harmony
-VERSION ?= 0.3.0
+VERSION ?= 0.3.2
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: all build test test-race cross-build clean
